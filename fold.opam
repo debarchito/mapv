@@ -11,8 +11,7 @@ depends: [
   "ocaml" {>= "5.5.0"}
   "mapv"
   "menhir" {>= "20260209"}
-  "raylib" {>= "2.2.2"}
-  "vg" {>= "0.9.5"}
+  "raylib" {>= "2.4.2"}
   "odoc" {with-doc}
 ]
 build: [

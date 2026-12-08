@@ -9,8 +9,7 @@ bug-reports: "https://codeberg.org/debarchito/map/issues"
 depends: [
   "dune" {>= "3.24"}
   "ocaml" {>= "5.5.0"}
-  "raylib" {>= "2.2.2"}
-  "vg" {>= "0.9.5"}
+  "raylib" {>= "2.4.2"}
   "odoc" {with-doc}
 ]
 build: [

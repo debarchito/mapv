@@ -51,7 +51,7 @@
           on = opam-nix.lib.${system};
 
           basePackagesQuery = {
-            ocaml-variants = "5.5.1+options,ocaml-option-flambda";
+            ocaml-variants = "5.5.2+options,ocaml-option-flambda";
             ocaml-config = "*";
             mapv = "*";
             fold = "*";
@@ -62,9 +62,21 @@
             ocaml-lsp-server = "*";
           };
 
-          scope = on.buildOpamProject' { repos = [ opam-repository ]; } (lib.cleanSource ./.) (
-            basePackagesQuery // devPackagesQuery
-          );
+          scope =
+            (on.buildOpamProject' { repos = [ opam-repository ]; } (lib.cleanSource ./.) (
+              basePackagesQuery // devPackagesQuery
+            )).overrideScope
+              (
+                _: prev: {
+                  nixpkgs = prev.nixpkgs.extend (
+                    _: super: {
+                      xorg = super.xorg // {
+                        libXfont = super.libxfont_2;
+                      };
+                    }
+                  );
+                }
+              );
 
           devPackages = builtins.attrValues (pkgs.lib.getAttrs (builtins.attrNames devPackagesQuery) scope);
         in
