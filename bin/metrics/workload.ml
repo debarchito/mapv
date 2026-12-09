@@ -3,13 +3,6 @@ open Mapv.Core
 open Mapv.Asm
 open Mapv.Bytecode
 
-(* Two post-dump workloads.
-
-   [no_gc] is a pure register loop: it never allocates and therefore never
-   touches the Mapv young/old heap.  [gc_pressure] allocates three objects per
-   inner iteration and writes one field per outer iteration, so it exercises
-   allocation, promotion, write barriers, minor GCs and major GCs. *)
-
 type t = {
   name : string;
   program : Instr.t array;

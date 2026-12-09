@@ -111,7 +111,7 @@ let archive_add t (ev : Ev.t) =
   (match ev.kind with
   | Ev.Instr _ -> b.instr <- b.instr + 1
   | Ev.Call _ -> b.calls <- b.calls + 1
-  | Ev.Con_yield _ -> b.yields <- b.yields + 1
+  | Ev.Perform _ -> b.yields <- b.yields + 1
   | Ev.Throw _ -> b.throws <- b.throws + 1
   | Ev.Alloc _ -> b.allocs <- b.allocs + 1
   | Ev.Gc { event = Ev.Minor_end { promoted } } ->
@@ -303,17 +303,19 @@ let continuations_at t tick =
   let news =
     scan t (fun ev ->
         match ev.kind with
-        | Ev.Con_new { pc = _; con_id } when ev.seq <= tick ->
-            Some (ev.seq, con_id)
+        | Ev.Create { pc = _; con_id } when ev.seq <= tick ->
+            Some (ev.seq, con_id, `Create)
+        | Ev.Copy { copy_id; _ } when ev.seq <= tick ->
+            Some (ev.seq, copy_id, `Copy)
         | _ -> None)
   in
   List.map
-    (fun (birth, cid) ->
+    (fun (birth, cid, born) ->
       let yields =
         List.length
           (scan t (fun ev ->
                match ev.kind with
-               | Ev.Con_yield { con_id; _ } when ev.seq <= tick && con_id = cid
+               | Ev.Perform { con_id; _ } when ev.seq <= tick && con_id = cid
                  ->
                    Some ()
                | _ -> None))
@@ -322,7 +324,7 @@ let continuations_at t tick =
         List.length
           (scan t (fun ev ->
                match ev.kind with
-               | Ev.Con_resume { con_id; _ } when ev.seq <= tick && con_id = cid
+               | Ev.Resume { con_id; _ } when ev.seq <= tick && con_id = cid
                  ->
                    Some ()
                | _ -> None))
@@ -332,15 +334,16 @@ let continuations_at t tick =
         (fun (ev : Ev.t) ->
           if ev.seq <= tick then
             match ev.kind with
-            | Ev.Con_yield { con_id; _ } when con_id = cid ->
+            | Ev.Perform { con_id; _ } when con_id = cid ->
                 last_yield := max !last_yield ev.seq
-            | Ev.Con_resume { con_id; _ } when con_id = cid ->
+            | Ev.Resume { con_id; _ } when con_id = cid ->
                 last_resume := max !last_resume ev.seq
             | _ -> ())
         t.ring;
       let status =
         if !last_resume > !last_yield && !last_resume >= 0 then `Running
         else if !last_yield >= 0 then `Suspended
+        else if born = `Copy then `Suspended
         else `New
       in
       (cid, birth, status, yields, resumes))
@@ -407,18 +410,19 @@ let of_read (r : Trace.Serializer.Read.t) =
   Array.iter (fun (s, pc, target) -> add s (Ev.Call { pc; target })) r.vm.calls;
   Array.iter (fun (s, pc) -> add s (Ev.Ret { pc })) r.vm.rets;
   Array.iter (fun (s, pc) -> add s (Ev.Throw { pc })) r.vm.throws;
-  let cid = ref 0 in
   Array.iter
-    (fun (s, pc) ->
-      add s (Ev.Con_new { pc; con_id = !cid });
-      incr cid)
+    (fun (s, pc, con_id) -> add s (Ev.Create { pc; con_id }))
     r.vm.con_news;
   Array.iter
-    (fun (s, con_id, pc) -> add s (Ev.Con_yield { con_id; pc }))
+    (fun (s, con_id, pc) -> add s (Ev.Perform { con_id; pc }))
     r.vm.con_yields;
   Array.iter
-    (fun (s, con_id, pc) -> add s (Ev.Con_resume { con_id; pc }))
+    (fun (s, con_id, pc) -> add s (Ev.Resume { con_id; pc }))
     r.vm.con_resumes;
+  Array.iter
+    (fun (s, pc, con_id, copy_id) ->
+      add s (Ev.Copy { pc; con_id; copy_id }))
+    r.vm.con_copies;
   Array.iter
     (fun (s, reg, value) -> add s (Ev.Reg_write { reg; value }))
     r.vm.reg_writes;

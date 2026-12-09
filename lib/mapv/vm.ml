@@ -13,21 +13,26 @@ type frame = {
 
 type handler = { handler_pc : int; handler_frame : int; handler_reg : int }
 
+type segment = {
+  frames : frame array;
+  regs : Value.t array;
+  handlers : handler array;
+  frame_base : int;
+  handler_base : int;
+  resume_pc : int;
+  resume_dst : int;
+}
+
 type con_state =
-  | Con_suspended of {
-      mutable resume_pc : int;
-      saved_regs : Value.t array;
+  | Con_suspended of segment
+  | Con_running of {
       caller_regs : Value.t array;
+      caller_con : continuation option;
+      boundary_frame : int;
     }
-  | Con_running of { caller_regs : Value.t array }
   | Con_dead
 
-type continuation = {
-  id : int;
-  mutable state : con_state;
-  program : bytes;
-  constants : Value.t array;
-}
+and continuation = { id : int; mutable state : con_state; program : bytes }
 
 module type TRACER = sig
   type ctx
@@ -36,9 +41,10 @@ module type TRACER = sig
   val on_call : ctx -> pc:int -> target:int -> unit
   val on_ret : ctx -> pc:int -> unit
   val on_throw : ctx -> pc:int -> unit
-  val on_con_new : ctx -> pc:int -> int
-  val on_con_yield : ctx -> con_id:int -> pc:int -> unit
-  val on_con_resume : ctx -> con_id:int -> pc:int -> unit
+  val on_create : ctx -> pc:int -> con_id:int -> unit
+  val on_perform : ctx -> con_id:int -> pc:int -> unit
+  val on_resume : ctx -> con_id:int -> pc:int -> unit
+  val on_copy : ctx -> pc:int -> con_id:int -> copy_id:int -> unit
   val on_reg_write : ctx -> reg:int -> value:Value.t -> unit
 end
 
@@ -49,18 +55,19 @@ module No_tracing = struct
   let on_call () ~pc:_ ~target:_ = ()
   let on_ret () ~pc:_ = ()
   let on_throw () ~pc:_ = ()
-  let on_con_new () ~pc:_ = 0
-  let on_con_yield () ~con_id:_ ~pc:_ = ()
-  let on_con_resume () ~con_id:_ ~pc:_ = ()
+  let on_create () ~pc:_ ~con_id:_ = ()
+  let on_perform () ~con_id:_ ~pc:_ = ()
+  let on_resume () ~con_id:_ ~pc:_ = ()
+  let on_copy () ~pc:_ ~con_id:_ ~copy_id:_ = ()
   let on_reg_write () ~reg:_ ~value:_ = ()
 end
 
 module Tracing = struct
   module Ev = Trace.Event
 
-  type ctx = { mutable bus : Trace.Bus.t option; mutable con_count : int }
+  type ctx = { mutable bus : Trace.Bus.t option }
 
-  let make () = { bus = None; con_count = 0 }
+  let make () = { bus = None }
   let set_bus ctx bus = ctx.bus <- Some bus
 
   let publish ctx kind =
@@ -71,14 +78,13 @@ module Tracing = struct
   let on_ret ctx ~pc = publish ctx (Ev.Ret { pc })
   let on_throw ctx ~pc = publish ctx (Ev.Throw { pc })
 
-  let on_con_new ctx ~pc =
-    let id = ctx.con_count in
-    publish ctx (Ev.Con_new { pc; con_id = id });
-    ctx.con_count <- ctx.con_count + 1;
-    id
+  let on_create ctx ~pc ~con_id = publish ctx (Ev.Create { pc; con_id })
+  let on_perform ctx ~con_id ~pc = publish ctx (Ev.Perform { con_id; pc })
+  let on_resume ctx ~con_id ~pc = publish ctx (Ev.Resume { con_id; pc })
 
-  let on_con_yield ctx ~con_id ~pc = publish ctx (Ev.Con_yield { con_id; pc })
-  let on_con_resume ctx ~con_id ~pc = publish ctx (Ev.Con_resume { con_id; pc })
+  let on_copy ctx ~pc ~con_id ~copy_id =
+    publish ctx (Ev.Copy { pc; con_id; copy_id })
+
   let on_reg_write ctx ~reg ~value = publish ctx (Ev.Reg_write { reg; value })
 end
 
@@ -131,8 +137,9 @@ module Make (H : Heap.S) (T : TRACER) :
     mutable status : status;
     tracer_ctx : T.ctx;
     symbols : symbol_registry;
-    mutable current_continuation : continuation option;
+    mutable con_stack : continuation list;
     mutable live_continuations : continuation list;
+    mutable next_con_id : int;
   }
 
   let create (cfg : Config.t) program heap_ctx tracer_ctx =
@@ -161,15 +168,15 @@ module Make (H : Heap.S) (T : TRACER) :
       status = Running;
       tracer_ctx;
       symbols = Symbol.create ();
-      current_continuation = None;
+      con_stack = [];
       live_continuations = [];
+      next_con_id = 0;
     }
 
   let collect_continuation_roots con =
     match con.state with
-    | Con_suspended { saved_regs; caller_regs; _ } ->
-        [| saved_regs; caller_regs |]
-    | Con_running { caller_regs } -> [| caller_regs |]
+    | Con_suspended segment -> [| segment.regs |]
+    | Con_running { caller_regs; _ } -> [| caller_regs |]
     | Con_dead -> [||]
 
   let roots vm =
@@ -188,6 +195,33 @@ module Make (H : Heap.S) (T : TRACER) :
 
   let current_handler_base vm =
     if vm.frame_sp = 0 then 0 else vm.frames.(vm.frame_sp - 1).handler_base
+
+  let current_con vm =
+    match vm.con_stack with con :: _ -> Some con | [] -> None
+
+  let capture_segment vm con ~resume_pc ~resume_dst =
+    let boundary =
+      match con.state with
+      | Con_running { boundary_frame; _ } -> boundary_frame
+      | _ -> vm.frame_sp
+    in
+    let boundary_frame = vm.frames.(boundary) in
+    let handler_base = boundary_frame.handler_base in
+    {
+      frames = Array.sub vm.frames boundary (vm.frame_sp - boundary);
+      regs = Array.copy vm.regs;
+      handlers =
+        Array.sub vm.handlers handler_base (max 0 (vm.handler_sp - handler_base));
+      frame_base = boundary;
+      handler_base;
+      resume_pc;
+      resume_dst;
+    }
+
+  let retire_continuation vm con =
+    con.state <- Con_dead;
+    vm.live_continuations <-
+      List.filter (fun c -> c != con) vm.live_continuations
 
   let maybe_gc vm =
     if H.needs_minor_gc vm.heap then
@@ -218,13 +252,30 @@ module Make (H : Heap.S) (T : TRACER) :
       fault vm
         (Format.asprintf "uncaught signal: %s" (Exception.signal_message s))
     else begin
-      let h = vm.handlers.(vm.handler_sp - 1) in
+      let target_pos = vm.handler_sp - 1 in
+      let target = vm.handlers.(target_pos) in
+      let rec abandon = function
+        | con :: rest -> (
+            match con.state with
+            | Con_running { caller_regs; boundary_frame; _ }
+              when target_pos < vm.frames.(boundary_frame).handler_base ->
+                let hb = vm.frames.(boundary_frame).handler_base in
+                retire_continuation vm con;
+                vm.con_stack <- rest;
+                Array.blit caller_regs 0 vm.regs 0 (Array.length vm.regs);
+                vm.frame_sp <- boundary_frame;
+                vm.handler_sp <- hb;
+                abandon rest
+            | _ -> ())
+        | [] -> ()
+      in
+      abandon vm.con_stack;
       vm.handler_sp <- vm.handler_sp - 1;
-      while vm.frame_sp > h.handler_frame do
+      while vm.frame_sp > target.handler_frame do
         vm.frame_sp <- vm.frame_sp - 1
       done;
-      vm.regs.(h.handler_reg) <- Value.Int code;
-      vm.pc <- h.handler_pc;
+      vm.regs.(target.handler_reg) <- Value.Int code;
+      vm.pc <- target.handler_pc;
       vm.status <- Running
     end
 
@@ -730,22 +781,30 @@ module Make (H : Heap.S) (T : TRACER) :
                 vm.frame_sp <- vm.frame_sp - 1;
                 vm.pc <- frame.return_pc;
                 if was_continuation_frame then begin
-                  (match vm.current_continuation with
-                  | Some con ->
+                  match vm.con_stack with
+                  | con :: rest ->
                       (match con.state with
-                      | Con_running { caller_regs } ->
-                          Array.blit caller_regs 0 vm.regs 0 256
+                      | Con_running { caller_regs; _ } ->
+                          Array.blit caller_regs 0 vm.regs 0
+                            (Array.length vm.regs)
                       | _ -> ());
-                      con.state <- Con_dead;
-                      vm.live_continuations <-
-                        List.filter
-                          (fun c -> c.id <> con.id)
-                          vm.live_continuations
-                  | None -> ());
-                  vm.current_continuation <- None
+                      retire_continuation vm con;
+                      vm.con_stack <- rest
+                  | [] -> ()
                 end;
-                vm.regs.(frame.ret_dst) <- result;
-                T.on_reg_write vm.tracer_ctx ~reg:frame.ret_dst ~value:result
+                if frame.ret_dst >= 0 && frame.ret_dst < Array.length vm.regs
+                then begin
+                  vm.regs.(frame.ret_dst) <- result;
+                  T.on_reg_write vm.tracer_ctx ~reg:frame.ret_dst ~value:result;
+                  if
+                    was_continuation_frame
+                    && frame.ret_dst + 1 < Array.length vm.regs
+                  then begin
+                    vm.regs.(frame.ret_dst + 1) <- Value.Nil;
+                    T.on_reg_write vm.tracer_ctx ~reg:(frame.ret_dst + 1)
+                      ~value:Value.Nil
+                  end
+                end
               end
           | 0x80 ->
               let handler_pc = rd_i32 prog pc4 in
@@ -782,19 +841,24 @@ module Make (H : Heap.S) (T : TRACER) :
                   let code_ptr = H.read vm.heap addr 0 in
                   match Value.get_native Value.bytecode_id code_ptr with
                   | Some code ->
-                      let con_id = T.on_con_new vm.tracer_ctx ~pc in
+                      let con_id = vm.next_con_id in
+                      vm.next_con_id <- con_id + 1;
+                      T.on_create vm.tracer_ctx ~pc ~con_id;
                       let con =
                         {
                           id = con_id;
                           state =
                             Con_suspended
                               {
+                                frames = [||];
+                                regs = Array.make (Array.length vm.regs) Value.Nil;
+                                handlers = [||];
+                                frame_base = 0;
+                                handler_base = 0;
                                 resume_pc = 0;
-                                saved_regs = Array.make 256 Value.Nil;
-                                caller_regs = Array.make 256 Value.Nil;
+                                resume_dst = -1;
                               };
                           program = code;
-                          constants = vm.constants;
                         }
                       in
                       let con_ptr =
@@ -806,75 +870,200 @@ module Make (H : Heap.S) (T : TRACER) :
                       T.on_reg_write vm.tracer_ctx ~reg:(base + a)
                         ~value:con_ptr;
                       vm.pc <- pc4
-                  | None -> fault vm "ConNew: closure has invalid code pointer")
+                  | None -> fault vm "Create: closure has invalid code pointer")
               | Value.NativeFun _ ->
-                  fault vm "ConNew: native functions cannot be continuations"
-              | _ -> fault vm "ConNew: expected closure Ptr")
+                  fault vm "Create: native functions cannot be continuations"
+              | _ -> fault vm "Create: expected closure Ptr")
           | 0x91 -> (
-              match vm.current_continuation with
-              | None -> fault vm "ConYield: no active continuation"
-              | Some con ->
-                  T.on_con_yield vm.tracer_ctx ~con_id:con.id ~pc;
-                  let yield_val = vm.regs.(base + b) in
-                  let frame = vm.frames.(vm.frame_sp - 1) in
-                  let saved_regs = Array.copy vm.regs in
-                  let caller_regs =
-                    match con.state with
-                    | Con_running { caller_regs } -> caller_regs
-                    | _ ->
-                        fault vm "ConYield: continuation not in running state";
-                        vm.regs
-                  in
-                  con.state <-
-                    Con_suspended { resume_pc = pc4; saved_regs; caller_regs };
-                  vm.current_continuation <- None;
-                  vm.handler_sp <- frame.handler_base;
-                  vm.frame_sp <- vm.frame_sp - 1;
-                  vm.pc <- frame.return_pc;
-                  Array.blit caller_regs 0 vm.regs 0 256;
-                  vm.regs.(frame.ret_dst) <- yield_val;
-                  T.on_reg_write vm.tracer_ctx ~reg:frame.ret_dst
-                    ~value:yield_val)
+              match vm.con_stack with
+              | [] -> fault vm "Perform: no active continuation"
+              | con :: rest -> (
+                  match con.state with
+                  | Con_running { caller_regs; boundary_frame; _ } ->
+                      let bframe = vm.frames.(boundary_frame) in
+                      if
+                        bframe.ret_dst < 0
+                        || bframe.ret_dst + 1 >= Array.length vm.regs
+                      then fault vm "Perform: result pair out of range"
+                      else if vm.frame_sp <= boundary_frame then
+                        fault vm "Perform: continuation boundary not active"
+                      else begin
+                        let op_val = vm.regs.(base + b) in
+                        let payload = vm.regs.(base + c) in
+                        let segment =
+                          capture_segment vm con ~resume_pc:pc4
+                            ~resume_dst:(base + a)
+                        in
+                        T.on_perform vm.tracer_ctx ~con_id:con.id ~pc;
+                        vm.frame_sp <- boundary_frame;
+                        vm.handler_sp <- bframe.handler_base;
+                        Array.blit caller_regs 0 vm.regs 0
+                          (Array.length vm.regs);
+                        vm.pc <- bframe.return_pc;
+                        vm.regs.(bframe.ret_dst) <- op_val;
+                        T.on_reg_write vm.tracer_ctx ~reg:bframe.ret_dst
+                          ~value:op_val;
+                        vm.regs.(bframe.ret_dst + 1) <- payload;
+                        T.on_reg_write vm.tracer_ctx ~reg:(bframe.ret_dst + 1)
+                          ~value:payload;
+                        con.state <- Con_suspended segment;
+                        vm.con_stack <- rest
+                      end
+                  | Con_dead -> fault vm "Perform: continuation is dead"
+                  | Con_suspended _ ->
+                      fault vm "Perform: continuation is not running")
+              )
           | 0x92 -> (
               match vm.regs.(base + b) with
               | Value.NativePtr _ as con_v -> (
                   match Value.get_native continuation_id con_v with
                   | Some con -> (
                       match con.state with
-                      | Con_dead -> fault vm "ConResume: continuation is dead"
+                      | Con_dead -> fault vm "Resume: continuation is dead"
                       | Con_running _ ->
-                          fault vm "ConResume: continuation already running"
-                      | Con_suspended { resume_pc; saved_regs; _ } ->
-                          T.on_con_resume vm.tracer_ctx ~con_id:con.id ~pc;
-                          let arg = vm.regs.(base + c) in
-                          let caller_regs = Array.copy vm.regs in
-                          con.state <- Con_running { caller_regs };
-                          vm.current_continuation <- Some con;
-                          Array.blit saved_regs 0 vm.regs 0 256;
-                          vm.regs.(0) <- arg;
-                          T.on_reg_write vm.tracer_ctx ~reg:0 ~value:arg;
-                          vm.pc <- pc4;
-                          do_call vm ~target:resume_pc ~arg_start:0 ~ret_dst:a
-                            ~prog:con.program ~is_continuation_frame:true)
-                  | None -> fault vm "ConResume: not a valid continuation")
-              | _ -> fault vm "ConResume: expected continuation")
+                          fault vm "Resume: continuation already running"
+                      | Con_suspended segment ->
+                          let dest = base + a in
+                          if dest < 0 || dest >= Array.length vm.regs then
+                            fault vm "Resume: destination register out of range"
+                          else begin
+                            T.on_resume vm.tracer_ctx ~con_id:con.id ~pc;
+                            let reply = vm.regs.(base + c) in
+                            let caller_regs = Array.copy vm.regs in
+                            let caller_con = current_con vm in
+                            let new_frame_base = vm.frame_sp in
+                            let frame_count = Array.length segment.frames in
+                            let handler_count = Array.length segment.handlers in
+                            let needed_frames =
+                              if frame_count = 0 then 1 else frame_count
+                            in
+                            if
+                              vm.frame_sp + needed_frames
+                              > Array.length vm.frames
+                            then fault vm "Resume: call stack overflow"
+                            else if
+                              vm.handler_sp + handler_count
+                              > Array.length vm.handlers
+                            then fault vm "Resume: handler stack overflow"
+                            else begin
+                              let delta_f =
+                                new_frame_base - segment.frame_base
+                              in
+                              let delta_h =
+                                vm.handler_sp - segment.handler_base
+                              in
+                              Array.iteri
+                                (fun i (h : handler) ->
+                                  vm.handlers.(vm.handler_sp + i) <-
+                                    {
+                                      h with
+                                      handler_frame = h.handler_frame + delta_f;
+                                    })
+                                segment.handlers;
+                              vm.handler_sp <- vm.handler_sp + handler_count;
+                              Array.iteri
+                                (fun i (f : frame) ->
+                                  vm.frames.(vm.frame_sp + i) <-
+                                    {
+                                      f with
+                                      handler_base = f.handler_base + delta_h;
+                                    })
+                                segment.frames;
+                              vm.frame_sp <- vm.frame_sp + frame_count;
+                              Array.blit segment.regs 0 vm.regs 0
+                                (Array.length vm.regs);
+                              let boundary_index =
+                                if frame_count = 0 then begin
+                                  let idx = vm.frame_sp in
+                                  vm.frames.(idx) <-
+                                    {
+                                      return_pc = pc4;
+                                      ret_dst = dest;
+                                      reg_base = base;
+                                      program = con.program;
+                                      handler_base = vm.handler_sp;
+                                      is_continuation_frame = true;
+                                    };
+                                  vm.frame_sp <- idx + 1;
+                                  idx
+                                end
+                                else new_frame_base
+                              in
+                              let bframe = vm.frames.(boundary_index) in
+                              let reply_dst =
+                                if segment.resume_dst < 0 then bframe.reg_base
+                                else segment.resume_dst
+                              in
+                              if
+                                reply_dst < 0
+                                || reply_dst >= Array.length vm.regs
+                              then fault vm "Resume: reply register out of range"
+                              else begin
+                                vm.regs.(reply_dst) <- reply;
+                                T.on_reg_write vm.tracer_ctx ~reg:reply_dst
+                                  ~value:reply;
+                                vm.frames.(boundary_index) <-
+                                  {
+                                    bframe with
+                                    return_pc = pc4;
+                                    ret_dst = dest;
+                                  };
+                                vm.pc <- segment.resume_pc;
+                                con.state <-
+                                  Con_running
+                                    {
+                                      caller_regs;
+                                      caller_con;
+                                      boundary_frame = boundary_index;
+                                    };
+                                vm.con_stack <- con :: vm.con_stack
+                              end
+                            end
+                          end)
+                  | None -> fault vm "Resume: not a valid continuation")
+              | _ -> fault vm "Resume: expected continuation")
           | 0x93 -> (
               match vm.regs.(base + b) with
               | Value.NativePtr _ as con_v -> (
                   match Value.get_native continuation_id con_v with
-                  | Some con ->
-                      let v =
-                        Value.Int
-                          (match con.state with
-                          | Con_suspended _ -> 0
-                          | Con_running _ -> 1
-                          | Con_dead -> 2)
-                      in
-                      vm.regs.(base + a) <- v;
-                      T.on_reg_write vm.tracer_ctx ~reg:(base + a) ~value:v;
-                      vm.pc <- pc4
-                  | None -> fault vm "ConStatus: not a valid continuation")
-              | _ -> fault vm "ConStatus: expected continuation")
+                  | Some con -> (
+                      match con.state with
+                      | Con_suspended segment ->
+                          let copy_id = vm.next_con_id in
+                          vm.next_con_id <- copy_id + 1;
+                          T.on_copy vm.tracer_ctx ~pc ~con_id:con.id ~copy_id;
+                          let copy_segment =
+                            {
+                              frames = Array.copy segment.frames;
+                              regs = Array.copy segment.regs;
+                              handlers = Array.copy segment.handlers;
+                              frame_base = segment.frame_base;
+                              handler_base = segment.handler_base;
+                              resume_pc = segment.resume_pc;
+                              resume_dst = segment.resume_dst;
+                            }
+                          in
+                          let copy =
+                            {
+                              id = copy_id;
+                              state = Con_suspended copy_segment;
+                              program = con.program;
+                            }
+                          in
+                          let v =
+                            Value.make_native ~tag:continuation_id
+                              ~finalizer:None copy
+                          in
+                          vm.live_continuations <-
+                            copy :: vm.live_continuations;
+                          vm.regs.(base + a) <- v;
+                          T.on_reg_write vm.tracer_ctx ~reg:(base + a) ~value:v;
+                          vm.pc <- pc4
+                      | Con_running _ ->
+                          fault vm "Copy: continuation is running"
+                      | Con_dead -> fault vm "Copy: continuation is dead")
+                  | None -> fault vm "Copy: not a valid continuation")
+              | _ -> fault vm "Copy: expected continuation")
           | op -> fault vm (Format.asprintf "unknown opcode 0x%02X" op)
         end
 
@@ -893,8 +1082,9 @@ module Make (H : Heap.S) (T : TRACER) :
     vm.frame_sp <- 0;
     vm.handler_sp <- 0;
     vm.status <- Running;
-    vm.current_continuation <- None;
+    vm.con_stack <- [];
     vm.live_continuations <- [];
+    vm.next_con_id <- 0;
     Array.fill vm.regs 0 (Array.length vm.regs) Value.Nil
 
   let is_done vm = match vm.status with Running -> false | _ -> true

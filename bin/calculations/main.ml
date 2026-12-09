@@ -28,7 +28,6 @@ let run prog n config =
       exit 1);
   VM.get_reg vm 1
 
-(* factorial: r0=n -> r1=n! *)
 let make_factorial () =
   let a = Asm.create () in
   let open Asm in
@@ -44,7 +43,6 @@ let make_factorial () =
   emit a Halt |> ignore;
   (link a).program
 
-(* fibonacci: r0=n -> r1=fib(n) *)
 let make_fibonacci () =
   let a = Asm.create () in
   let open Asm in
@@ -63,7 +61,6 @@ let make_fibonacci () =
   emit a Halt |> ignore;
   (link a).program
 
-(* triangular: r0=n -> r1=sum 1..n *)
 let make_triangular () =
   let a = Asm.create () in
   let open Asm in
@@ -79,7 +76,6 @@ let make_triangular () =
   emit a Halt |> ignore;
   (link a).program
 
-(* pow2: r0=n -> r1=2^n *)
 let make_pow2 () =
   let a = Asm.create () in
   let open Asm in
@@ -95,7 +91,6 @@ let make_pow2 () =
   emit a Halt |> ignore;
   (link a).program
 
-(* sum of squares: r0=n -> r1=1^2+..+n^2, r2=counter *)
 let make_sum_of_squares () =
   let a = Asm.create () in
   let open Asm in
@@ -103,9 +98,9 @@ let make_sum_of_squares () =
   label a "main";
   emit a (Load (1, 0)) |> ignore;
   emit a (Load (2, 1)) |> ignore;
-  (* r0=n, r1=acc, r2=i from 1..n *)
+
   label a "loop";
-  (* if r2 > n: done. use r0 as countdown instead *)
+
   jz a 0 "done";
   emit a (Mul (3, 2, 2)) |> ignore;
   emit a (Add (1, 1, 3)) |> ignore;
@@ -116,7 +111,6 @@ let make_sum_of_squares () =
   emit a Halt |> ignore;
   (link a).program
 
-(* collatz: r0=n -> r1=steps *)
 let make_collatz () =
   let a = Asm.create () in
   let open Asm in
@@ -124,14 +118,14 @@ let make_collatz () =
   label a "main";
   emit a (Load (1, 0)) |> ignore;
   label a "loop";
-  (* done if n == 1, check by subtracting 1 and testing zero *)
+
   emit a (SubI (29, 0, 1)) |> ignore;
   jz a 29 "done";
-  (* even check: r29 = n & ~1, if r29 == n then even *)
+
   emit a (ShrI (29, 0, 1)) |> ignore;
   emit a (ShlI (29, 29, 1)) |> ignore;
   emit a (Sub (28, 0, 29)) |> ignore;
-  (* r28 = 0 if even, 1 if odd *)
+
   jnz a 28 "odd";
   emit a (ShrI (0, 0, 1)) |> ignore;
   jmp a "next";
@@ -145,7 +139,6 @@ let make_collatz () =
   emit a Halt |> ignore;
   (link a).program
 
-(* isqrt: r0=n -> r1=floor(sqrt(n)) *)
 let make_isqrt () =
   let a = Asm.create () in
   let open Asm in
@@ -155,17 +148,14 @@ let make_isqrt () =
   label a "loop";
   emit a (AddI (29, 1, 1)) |> ignore;
   emit a (Mul (28, 29, 29)) |> ignore;
-  (* r28 = (r1+1)^2, need r28 > r0 to stop *)
-  (* r28 - r0, if <= 0 continue *)
+
   emit a (Sub (27, 28, 0)) |> ignore;
-  (* if r27 <= 0 keep going: jz handles ==0, need to also catch negative *)
-  (* use: if r28 - r0 - 1 < 0 i.e. r28 <= r0, continue *)
+
   emit a (SubI (27, 27, 1)) |> ignore;
-  (* r27 < 0 means (r1+1)^2 <= n, so increment *)
-  (* check sign bit via ShrI by 62 to get sign *)
+
   emit a (ShrI (27, 27, 30)) |> ignore;
   jnz a 27 "inc";
-  (* also check zero: (r1+1)^2 == n means r1+1 is exact sqrt, still increment *)
+
   emit a (Sub (27, 28, 0)) |> ignore;
   jz a 27 "inc";
   jmp a "done";
@@ -176,7 +166,6 @@ let make_isqrt () =
   emit a Halt |> ignore;
   (link a).program
 
-(* gcd: r0=a, r1=b -> r1=gcd(a,b) *)
 let make_gcd () =
   let a = Asm.create () in
   let open Asm in

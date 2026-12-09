@@ -1,7 +1,8 @@
 open Core
 
 let magic = "MAPVT"
-let version = 3
+let version = 4
+let version_prev = 3
 let version_legacy = 2
 let sec_events = 0x00
 let sec_vm = 0x00
@@ -64,17 +65,23 @@ module Write = struct
     | Ev.Throw { pc } ->
         u8 buf 3;
         u32 buf pc
-    | Ev.Con_new { pc; con_id = _ } ->
+    | Ev.Create { pc; con_id } ->
         u8 buf 4;
-        u32 buf pc
-    | Ev.Con_yield { con_id; pc } ->
+        u32 buf pc;
+        u32 buf con_id
+    | Ev.Perform { con_id; pc } ->
         u8 buf 5;
         u32 buf con_id;
         u32 buf pc
-    | Ev.Con_resume { con_id; pc } ->
+    | Ev.Resume { con_id; pc } ->
         u8 buf 6;
         u32 buf con_id;
         u32 buf pc
+    | Ev.Copy { pc; con_id; copy_id } ->
+        u8 buf 14;
+        u32 buf pc;
+        u32 buf con_id;
+        u32 buf copy_id
     | Ev.Reg_write { reg; value = v } ->
         u8 buf 7;
         u32 buf reg;
@@ -191,9 +198,10 @@ module Read = struct
     calls : (int * int * int) array;
     rets : (int * int) array;
     throws : (int * int) array;
-    con_news : (int * int) array;
+    con_news : (int * int * int) array;
     con_yields : (int * int * int) array;
     con_resumes : (int * int * int) array;
+    con_copies : (int * int * int * int) array;
     reg_writes : (int * int * Value.t) array;
   }
 
@@ -220,9 +228,7 @@ module Read = struct
     | 4 -> Event.Major_end
     | _ -> Event.Major_end
 
-  (* ---- v3: single event stream ---- *)
-
-  let events_section cur =
+  let events_section ~v4 cur =
     let n = u32 cur in
     let instrs = ref [] in
     let calls = ref [] in
@@ -231,6 +237,8 @@ module Read = struct
     let con_news = ref [] in
     let con_yields = ref [] in
     let con_resumes = ref [] in
+    let con_copies = ref [] in
+    let next_v3_con_id = ref 0 in
     let reg_writes = ref [] in
     let allocs = ref [] in
     let frees = ref [] in
@@ -253,7 +261,17 @@ module Read = struct
           calls := (seq, pc, target) :: !calls
       | 2 -> rets := (seq, u32 cur) :: !rets
       | 3 -> throws := (seq, u32 cur) :: !throws
-      | 4 -> con_news := (seq, u32 cur) :: !con_news
+      | 4 ->
+          let pc = u32 cur in
+          if v4 then begin
+            let con_id = u32 cur in
+            con_news := (seq, pc, con_id) :: !con_news
+          end
+          else begin
+            let con_id = !next_v3_con_id in
+            next_v3_con_id := con_id + 1;
+            con_news := (seq, pc, con_id) :: !con_news
+          end
       | 5 ->
           let con_id = u32 cur in
           let pc = u32 cur in
@@ -283,6 +301,11 @@ module Read = struct
           let v = value cur in
           writes := (seq, addr, field, v) :: !writes
       | 13 -> events := (seq, gc_event cur) :: !events
+      | 14 ->
+          let pc = u32 cur in
+          let con_id = u32 cur in
+          let copy_id = u32 cur in
+          con_copies := (seq, pc, con_id, copy_id) :: !con_copies
       | tag ->
           raise
             (Exception.Panic
@@ -299,6 +322,7 @@ module Read = struct
         con_news = arr !con_news;
         con_yields = arr !con_yields;
         con_resumes = arr !con_resumes;
+        con_copies = arr !con_copies;
         reg_writes = arr !reg_writes;
       }
     in
@@ -313,8 +337,6 @@ module Read = struct
     in
     let gc = { events = arr !events } in
     { vm; heap; gc; head = !head }
-
-  (* ---- v2: legacy multi-section ---- *)
 
   let vm_section cur =
     let n_instrs = u32 cur in
@@ -350,10 +372,10 @@ module Read = struct
     in
     let n_con_news = u32 cur in
     let con_news =
-      Array.init n_con_news (fun _ ->
+      Array.init n_con_news (fun i ->
           let tick = u32 cur in
           let pc = u32 cur in
-          (tick, pc))
+          (tick, pc, i))
     in
     let n_con_yields = u32 cur in
     let con_yields =
@@ -387,6 +409,7 @@ module Read = struct
       con_news;
       con_yields;
       con_resumes;
+      con_copies = [||];
       reg_writes;
     }
 
@@ -481,7 +504,7 @@ module Read = struct
     Array.iter (fun (t, _, _) -> bump t) vm.calls;
     Array.iter (fun (t, _) -> bump t) vm.rets;
     Array.iter (fun (t, _) -> bump t) vm.throws;
-    Array.iter (fun (t, _) -> bump t) vm.con_news;
+    Array.iter (fun (t, _, _) -> bump t) vm.con_news;
     Array.iter (fun (t, _, _) -> bump t) vm.con_yields;
     Array.iter (fun (t, _, _) -> bump t) vm.con_resumes;
     Array.iter (fun (t, _, _) -> bump t) vm.reg_writes;
@@ -505,10 +528,14 @@ module Read = struct
     let secs = read_table cur in
     match ver with
     | v when v = version_legacy -> load_legacy cur secs
+    | v when v = version_prev ->
+        let off = require secs sec_events "events" in
+        seek cur off;
+        events_section ~v4:false cur
     | v when v = version ->
         let off = require secs sec_events "events" in
         seek cur off;
-        events_section cur
+        events_section ~v4:true cur
     | _ ->
         raise
           (Exception.Panic

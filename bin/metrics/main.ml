@@ -1,21 +1,4 @@
-(* Headless tracing-overhead benchmark.
-
-   Emits four raw CSV dumps:
-
-     metrics_runs.csv      one row per measured run (wide)
-     metrics_fidelity.csv  one row per workload x sample rate x event kind
-     metrics_actual.csv    ground-truth operation counts per workload/rate
-     metrics_summary.csv   mean/median/std/min/max/n per run group
-
-   The measured workloads are POST_DUMP style: execute the bytecode, keep the
-   recorder in memory, then serialize.  Nothing in this harness starts the live
-   visualizer. *)
-
 open Mapv
-
-(* ------------------------------------------------------------------ *)
-(* Environment metadata *)
-(* ------------------------------------------------------------------ *)
 
 let run_cmd cmd =
   try
@@ -111,10 +94,6 @@ let timestamp_utc () =
   let tm = Unix.gmtime (Unix.time ()) in
   Printf.sprintf "%04d-%02d-%02dT%02d:%02d:%02dZ" (tm.tm_year + 1900)
     (tm.tm_mon + 1) tm.tm_mday tm.tm_hour tm.tm_min tm.tm_sec
-
-(* ------------------------------------------------------------------ *)
-(* Rows *)
-(* ------------------------------------------------------------------ *)
 
 type row = {
   run_id : int;
@@ -429,10 +408,6 @@ let row_values r env =
   let assoc = row_assoc r env in
   List.map (fun k -> List.assoc k assoc) header_runs
 
-(* ------------------------------------------------------------------ *)
-(* Fidelity *)
-(* ------------------------------------------------------------------ *)
-
 type kind_spec = {
   kind_name : string;
   kind_actual : Measure.actual -> int;
@@ -727,10 +702,6 @@ let actual_values ~workload ~sample_rate ~(a : Measure.actual)
     Csv.float res.Measure.gc_allocated_bytes;
   ]
 
-(* ------------------------------------------------------------------ *)
-(* Summary *)
-(* ------------------------------------------------------------------ *)
-
 let mean xs =
   match xs with
   | [] -> Float.nan
@@ -827,10 +798,6 @@ let summary_rows (rows : row list) =
                     ])
             metric_names)
     keys
-
-(* ------------------------------------------------------------------ *)
-(* Main *)
-(* ------------------------------------------------------------------ *)
 
 let rec mkdir_p dir =
   if dir = "" || dir = "." || dir = "/" then ()
@@ -981,7 +948,6 @@ let () =
       :: !rows
   in
 
-  (* ---- ground truth: one counting run per workload x sample rate ---- *)
   List.iter
     (fun (wl : Workload.t) ->
       List.iter
@@ -1000,7 +966,6 @@ let () =
         rates)
     workloads;
 
-  (* ---- performance phase: every rep in every mode, sample_rate=1 ---- *)
   List.iter
     (fun (wl : Workload.t) ->
       let gt1 =
@@ -1041,7 +1006,6 @@ let () =
       done)
     workloads;
 
-  (* ---- fidelity phase: traced run vs exact counting run ---- *)
   List.iter
     (fun (wl : Workload.t) ->
       List.iter

@@ -9,10 +9,6 @@ type mode = Off | On | Count
 let mode_name = function Off -> "off" | On -> "on" | Count -> "count"
 let ns_of a b = Int64.of_float ((b -. a) *. 1e9)
 
-(* Wall-clock time spent inside Mapv's collector.  [Minor_start]/[Minor_end]
-   delimit a minor collection.  [Major_mark] is published after marking, so a
-   major collection starts at the preceding [Minor_end] and ends at
-   [Major_end]; this includes the mark and sweep work. *)
 type gc_timer = {
   mutable minor_started : float option;
   mutable major_started : float option;
@@ -81,9 +77,6 @@ module Heap_timed = struct
   let on_write _ ~addr:_ ~field:_ _ = ()
 end
 
-(* Event counts, either as observed in a serialized trace or as produced by the
-   counting tracer.  GC sub-kinds are part of [gc] and must not be added to it
-   again when computing [total]. *)
 type counts = {
   total : int;
   instr : int;
@@ -237,10 +230,6 @@ type result = {
   status : string;
 }
 
-(* ------------------------------------------------------------------ *)
-(* Counting tracer: sees every operation, publishes nothing. *)
-(* ------------------------------------------------------------------ *)
-
 module Heap_counter = struct
   type ctx = {
     mutable alloc : int;
@@ -295,8 +284,6 @@ module Heap_counter = struct
     | Trace.Event.Major_sweep _ -> c.gc_major_sweep <- c.gc_major_sweep + 1
     | Trace.Event.Major_end -> c.gc_major_end <- c.gc_major_end + 1
 
-  (* Mirrors Heap.Tracing.on_read/on_write: one shared tick, incremented on
-     every read and every write, publish when [tick mod sample_rate = 0]. *)
   let on_read c ~addr:_ ~field:_ _ =
     c.read <- c.read + 1;
     c.tick <- c.tick + 1;
@@ -348,7 +335,6 @@ module Vm_counter = struct
     mutable con_yield : int;
     mutable con_resume : int;
     mutable reg_write : int;
-    mutable con_count : int;
   }
 
   let make () =
@@ -361,7 +347,6 @@ module Vm_counter = struct
       con_yield = 0;
       con_resume = 0;
       reg_write = 0;
-      con_count = 0;
     }
 
   let on_instr c ~pc:_ ~op:_ = c.instr <- c.instr + 1
@@ -369,14 +354,10 @@ module Vm_counter = struct
   let on_ret c ~pc:_ = c.ret <- c.ret + 1
   let on_throw c ~pc:_ = c.throw <- c.throw + 1
 
-  let on_con_new c ~pc:_ =
-    let id = c.con_count in
-    c.con_count <- id + 1;
-    c.con_new <- c.con_new + 1;
-    id
-
-  let on_con_yield c ~con_id:_ ~pc:_ = c.con_yield <- c.con_yield + 1
-  let on_con_resume c ~con_id:_ ~pc:_ = c.con_resume <- c.con_resume + 1
+  let on_create c ~pc:_ ~con_id:_ = c.con_new <- c.con_new + 1
+  let on_perform c ~con_id:_ ~pc:_ = c.con_yield <- c.con_yield + 1
+  let on_resume c ~con_id:_ ~pc:_ = c.con_resume <- c.con_resume + 1
+  let on_copy c ~pc:_ ~con_id:_ ~copy_id:_ = c.con_new <- c.con_new + 1
   let on_reg_write c ~reg:_ ~value:_ = c.reg_write <- c.reg_write + 1
 end
 
@@ -413,10 +394,6 @@ let actual_of_counters (h : Heap_counter.ctx) (v : Vm_counter.ctx) =
     a_live_objects = h.alloc - h.free;
   }
 
-(* ------------------------------------------------------------------ *)
-(* Trace inspection *)
-(* ------------------------------------------------------------------ *)
-
 let count_gc pred events =
   Array.fold_left (fun n (_, ev) -> if pred ev then n + 1 else n) 0 events
 
@@ -428,7 +405,9 @@ let counts_of_trace (t : Trace.Serializer.Read.t) =
   let call = Array.length t.vm.calls in
   let ret = Array.length t.vm.rets in
   let throw = Array.length t.vm.throws in
-  let con_new = Array.length t.vm.con_news in
+  let con_new =
+    Array.length t.vm.con_news + Array.length t.vm.con_copies
+  in
   let con_yield = Array.length t.vm.con_yields in
   let con_resume = Array.length t.vm.con_resumes in
   let reg_write = Array.length t.vm.reg_writes in
@@ -476,9 +455,10 @@ let seq_stats (t : Trace.Serializer.Read.t) =
     Array.iter (fun (s, _, _) -> mark s) t.vm.calls;
     Array.iter (fun (s, _) -> mark s) t.vm.rets;
     Array.iter (fun (s, _) -> mark s) t.vm.throws;
-    Array.iter (fun (s, _) -> mark s) t.vm.con_news;
+    Array.iter (fun (s, _, _) -> mark s) t.vm.con_news;
     Array.iter (fun (s, _, _) -> mark s) t.vm.con_yields;
     Array.iter (fun (s, _, _) -> mark s) t.vm.con_resumes;
+    Array.iter (fun (s, _, _, _) -> mark s) t.vm.con_copies;
     Array.iter (fun (s, _, _) -> mark s) t.vm.reg_writes;
     Array.iter (fun (s, _, _, _) -> mark s) t.heap.allocs;
     Array.iter (fun (s, _) -> mark s) t.heap.frees;
@@ -492,10 +472,6 @@ let seq_stats (t : Trace.Serializer.Read.t) =
     done;
     (head, !gaps, !dup)
   end
-
-(* ------------------------------------------------------------------ *)
-(* Process / GC probes *)
-(* ------------------------------------------------------------------ *)
 
 let read_status_kb key =
   let ic = open_in "/proc/self/status" in
@@ -537,10 +513,6 @@ let mapv_of_heap (s : Heap.stats) =
     s.old_total,
     s.n_chunks,
     s.alloc_count )
-
-(* ------------------------------------------------------------------ *)
-(* Runners *)
-(* ------------------------------------------------------------------ *)
 
 let execute_off ~workload =
   let module H = Heap.Make (Heap_timed) in
@@ -803,10 +775,6 @@ let execute_on ~workload ~sample_rate ~trace_path =
     roundtrip_ok;
     status;
   }
-
-(* ------------------------------------------------------------------ *)
-(* Fork isolation *)
-(* ------------------------------------------------------------------ *)
 
 type child_msg = Done of result | Failed of string
 

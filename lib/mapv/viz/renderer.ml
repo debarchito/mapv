@@ -171,10 +171,10 @@ let op_name = function
   | 0x80 -> "Try"
   | 0x81 -> "Throw"
   | 0x82 -> "EndTry"
-  | 0x90 -> "ConNew"
-  | 0x91 -> "ConYield"
-  | 0x92 -> "ConResume"
-  | 0x93 -> "ConStatus"
+  | 0x90 -> "Create"
+  | 0x91 -> "Perform"
+  | 0x92 -> "Resume"
+  | 0x93 -> "Copy"
   | op -> Printf.sprintf "op_%02X" op
 
 let op_col = function
@@ -536,7 +536,7 @@ let draw_event_track state x y w =
           in
           draw_rect (tx t) (y + event_h - eh) 1 eh ec
       | Ev.Call _ -> draw_rect (tx t) y 1 4 (ca 96 199 128 170)
-      | Ev.Con_yield _ -> draw_rect (tx t) y 1 4 (ca 96 186 180 170)
+      | Ev.Perform _ -> draw_rect (tx t) y 1 4 (ca 96 186 180 170)
       | _ -> ());
   draw_rect (tx state.pb.tick) y 1 event_h col_recent
 

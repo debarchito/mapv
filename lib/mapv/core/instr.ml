@@ -60,10 +60,10 @@ type t =
   | Try of int * reg
   | Throw of reg
   | EndTry
-  | ConNew of reg * reg
-  | ConYield of reg * reg
-  | ConResume of reg * reg * reg
-  | ConStatus of reg * reg
+  | Create of reg * reg
+  | Perform of reg * reg * reg
+  | Resume of reg * reg * reg
+  | Copy of reg * reg
 
 let pp fmt = function
   | Nop -> Format.fprintf fmt "Nop"
@@ -130,11 +130,12 @@ let pp fmt = function
   | Try (h, c) -> Format.fprintf fmt "Try        handler=%d catch->r%d" h c
   | Throw r -> Format.fprintf fmt "Throw      r%d" r
   | EndTry -> Format.fprintf fmt "EndTry"
-  | ConNew (d, s) -> Format.fprintf fmt "ConNew     r%d <- fiber(r%d)" d s
-  | ConYield (d, v) -> Format.fprintf fmt "ConYield   r%d <- yield(r%d)" d v
-  | ConResume (d, f, v) ->
-      Format.fprintf fmt "ConResume  r%d <- resume(r%d, r%d)" d f v
-  | ConStatus (d, f) -> Format.fprintf fmt "ConStatus  r%d <- status(r%d)" d f
+  | Create (d, f) -> Format.fprintf fmt "Create     r%d <- fiber(r%d)" d f
+  | Perform (d, op, v) ->
+      Format.fprintf fmt "Perform    r%d <- perform(r%d, r%d)" d op v
+  | Resume (d, k, v) ->
+      Format.fprintf fmt "Resume     r%d <- resume(r%d, r%d)" d k v
+  | Copy (d, k) -> Format.fprintf fmt "Copy       r%d <- copy(r%d)" d k
 
 let to_string i =
   pp Format.str_formatter i;

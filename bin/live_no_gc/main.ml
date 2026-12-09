@@ -3,17 +3,6 @@ open Mapv.Core
 open Mapv.Asm
 open Mapv.Bytecode
 
-(* let make_program () = *)
-(* let a = Asm.create () in *)
-(* let open Asm in *)
-(* let open Instr in *)
-(* label a "start"; *)
-(* emit a (Load (4, 0)) |> ignore; *)
-(* label a "loop"; *)
-(* emit a (AddI (4, 4, 2)) |> ignore; *)
-(* jmp a "loop"; *)
-(* link a *)
-
 let make_program () =
   let a = Asm.create () in
   let open Asm in

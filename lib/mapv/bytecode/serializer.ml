@@ -137,8 +137,8 @@ module Write = struct
     | Instr.Try _ -> 8
     | Instr.Throw _ -> 4
     | Instr.EndTry -> 4
-    | Instr.ConNew _ | Instr.ConYield _ -> 4
-    | Instr.ConResume _ | Instr.ConStatus _ -> 4
+    | Instr.Create _ | Instr.Perform _ -> 4
+    | Instr.Resume _ | Instr.Copy _ -> 4
 
   let compute_byte_offsets code =
     let offsets = Array.make (Array.length code) 0 in
@@ -148,8 +148,7 @@ module Write = struct
       let size =
         match code.(i) with
         | Instr.LoadF _ ->
-            (* float immediates are 8-byte aligned, so a LoadF occupies 12 or
-               16 bytes depending on its position in the stream *)
+
             let aligned = (!pos + 4 + 7) land lnot 7 in
             aligned + 8 - !pos
         | i -> instr_size i
@@ -269,10 +268,10 @@ module Write = struct
         i32 buf offsets.(handler)
     | Instr.Throw r -> header 0x81 r 0 0
     | Instr.EndTry -> header 0x82 0 0 0
-    | Instr.ConNew (d, s) -> header 0x90 d s 0
-    | Instr.ConYield (d, v) -> header 0x91 d v 0
-    | Instr.ConResume (d, f, v) -> header 0x92 d f v
-    | Instr.ConStatus (d, f) -> header 0x93 d f 0
+    | Instr.Create (d, f) -> header 0x90 d f 0
+    | Instr.Perform (d, op, v) -> header 0x91 d op v
+    | Instr.Resume (d, k, v) -> header 0x92 d k v
+    | Instr.Copy (d, k) -> header 0x93 d k 0
 
   let func buf (f : func) =
     string buf f.name;
@@ -470,10 +469,10 @@ module Read = struct
     | 0x80 -> Instr.Try (i32 cur, a)
     | 0x81 -> Instr.Throw a
     | 0x82 -> Instr.EndTry
-    | 0x90 -> Instr.ConNew (a, b)
-    | 0x91 -> Instr.ConYield (a, b)
-    | 0x92 -> Instr.ConResume (a, b, c)
-    | 0x93 -> Instr.ConStatus (a, b)
+    | 0x90 -> Instr.Create (a, b)
+    | 0x91 -> Instr.Perform (a, b, c)
+    | 0x92 -> Instr.Resume (a, b, c)
+    | 0x93 -> Instr.Copy (a, b)
     | op ->
         raise
           (Exception.Panic
